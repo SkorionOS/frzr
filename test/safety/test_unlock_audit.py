@@ -6,6 +6,7 @@ import subprocess
 import tempfile
 import time
 import unittest
+from uuid import UUID
 
 SOURCE = Path(__file__).resolve().parents[2] / 'frzr-unlock'
 
@@ -89,6 +90,13 @@ cp() {
             self.assertTrue(any(f'event={phase} ' in f'{line} ' for line in events), events)
         self.assertIn('status=0', events[-1])
         self.assertTrue(all('caller=' in line and 'boot_id=' in line for line in events), events)
+
+    def test_missing_efi_source_still_records_copy_failure(self):
+        (self.esp / 'test-deployment/initramfs-linux.img').unlink()
+        result = self.run_unlock()
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn('event=end stage=esp_copy status=1', self.events()[-1])
+        self.assertEqual(self.entry.read_text(), 'initrd /test-deployment/initramfs-linux.img\n')
 
     def test_records_failed_copy_without_changing_exit_status(self):
         result = self.run_unlock(FAIL_ESP_COPY='1')
@@ -179,6 +187,8 @@ cp() {
         self.assertEqual(len(events), 12)
         invocations = {event['invocation'] for event in events}
         self.assertEqual(len(invocations), 4)
+        for invocation in invocations:
+            self.assertEqual(UUID(invocation.rsplit(':', 1)[1]).version, 4)
         for invocation in invocations:
             self.assertEqual(
                 [e['event'] for e in events if e['invocation'] == invocation],

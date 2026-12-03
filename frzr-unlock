@@ -107,6 +107,9 @@ if [[ -r /proc/self/cgroup ]]; then
 	done < /proc/self/cgroup
 fi
 audit_id="$audit_boot_id:$audit_pid:${EPOCHREALTIME:-0}"
+if [[ -r /proc/sys/kernel/random/uuid ]] && IFS= read -r audit_uuid < /proc/sys/kernel/random/uuid; then
+	audit_id="$audit_boot_id:$audit_pid:$audit_uuid"
+fi
 audit_stage=release_check
 trap 'finish_unlock_audit "$?"' EXIT
 trap 'interrupt_unlock_audit HUP 129' HUP
