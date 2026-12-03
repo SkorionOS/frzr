@@ -2,11 +2,120 @@
 
 set -e
 
+# The caller holds the audit lock throughout rotation and append.
+rotate_unlock_audit() (
+	local log=$1 temporary="$1.rotate.tmp" n
+	trap 'rm -f -- "$temporary"' EXIT
+	zstd -q -1 -c -- "$log" > "$temporary" || return 1
+	sync -- "$temporary" || return 1
+	for (( n = 13; n > 0; n-- )); do
+		[[ -e "$log.$n.zst" ]] || continue
+		mv -fT -- "$log.$n.zst" "$log.$((n + 1)).zst" || return 1
+	done
+	mv -fT -- "$temporary" "$log.1.zst" || return 1
+	sync -- "${log%/*}" || return 1
+	# The archive is durable before we discard its uncompressed copy.
+	: > "$log" || return 1
+	sync -- "$log"
+)
+
+append_unlock_audit() (
+	local event=$1 status=$2 now modified bytes
+	umask 077
+	mkdir -p -- "$audit_dir" || return 1
+	exec 9>>"$audit_dir/.unlock.lock" || return 1
+	flock -x 9 || return 1
+
+	now=$(date -u +%FT%T.%3NZ) || return 1
+	if [[ -s "$audit_log" ]]; then
+		modified=$(date -u -r "$audit_log" +%F) || return 1
+		bytes=$(stat -c %s -- "$audit_log") || return 1
+		if [[ "${now%%T*}" != "$modified" ]] || (( bytes >= 256 * 1024 )); then
+			rotate_unlock_audit "$audit_log" || return 1
+		fi
+	fi
+
+	printf '%s event=%s stage=%s status=%s invocation=%q boot_id=%q pid=%s caller_pid=%s caller=%q unit=%q sudo_user=%q deployment=%q entry=%q\n' \
+		"$now" "$event" "$audit_stage" "$status" "$audit_id" "$audit_boot_id" "$audit_pid" \
+		"$audit_parent_pid" "$audit_caller" "$audit_unit" "$audit_sudo_user" \
+		"${DEPLOYMENT:--}" "${BOOT_CFG:--}" >> "$audit_log" || return 1
+	# Persist the event before returning to a caller that is about to edit the ESP.
+	sync -- "$audit_log" "$audit_dir" "${audit_dir%/*}"
+)
+
+record_unlock_phase() {
+	if ! append_unlock_audit "$1" -; then
+		printf 'frzr-unlock: cannot persist %s audit record in %s\n' "$1" "$audit_log" >&2
+		return 1
+	fi
+}
+
+finish_unlock_audit() {
+	local status=$1
+	if ! append_unlock_audit end "$status"; then
+		printf 'frzr-unlock: cannot persist completion audit record in %s\n' "$audit_log" >&2
+	fi
+}
+
+interrupt_unlock_audit() {
+	local signal=$1 status=$2
+	trap - EXIT "$signal"
+	finish_unlock_audit "$status"
+	kill -s "$signal" "$audit_pid"
+}
 
 if [ $EUID -ne 0 ]; then
 	echo "$(basename $0) must be run as root"
 	exit 1
 fi
+
+audit_dir=/var/log/frzr
+audit_log="$audit_dir/unlock.log"
+audit_boot_id=-
+audit_pid=$$
+audit_parent_pid=$PPID
+audit_caller=-
+audit_unit=-
+audit_sudo_user=${SUDO_USER:--}
+if [[ -r /proc/sys/kernel/random/boot_id ]]; then
+	IFS= read -r audit_boot_id < /proc/sys/kernel/random/boot_id || true
+fi
+if [[ -r /proc/$audit_parent_pid/comm ]]; then
+	IFS= read -r audit_caller < "/proc/$audit_parent_pid/comm" || true
+fi
+if [[ -r /proc/$audit_parent_pid/cmdline ]]; then
+	# Use a shell script basename when the parent was invoked through an interpreter.
+	# Command arguments can contain credentials and are omitted from the record.
+	{
+		IFS= read -r -d '' parent_executable &&
+			IFS= read -r -d '' parent_script
+	} 2>/dev/null < "/proc/$audit_parent_pid/cmdline" || true
+	case "${parent_executable##*/}" in
+		bash|sh|ash|dash|ksh|zsh)
+			if [[ "$parent_script" = /* && -f "$parent_script" ]] ||
+				[[ "$parent_script" != -* && -f "/proc/$audit_parent_pid/cwd/$parent_script" ]]; then
+				audit_caller=${parent_script##*/}
+			fi
+			;;
+	esac
+fi
+if [[ -r /proc/self/cgroup ]]; then
+	while IFS=: read -r _ _ cgroup_path; do
+		case "$cgroup_path" in
+			*.service|*.scope) audit_unit=${cgroup_path##*/}; break ;;
+		esac
+	done < /proc/self/cgroup
+fi
+audit_id="$audit_boot_id:$audit_pid:${EPOCHREALTIME:-0}"
+if [[ -r /proc/sys/kernel/random/uuid ]] && IFS= read -r audit_uuid < /proc/sys/kernel/random/uuid; then
+	audit_id="$audit_boot_id:$audit_pid:$audit_uuid"
+fi
+audit_stage=release_check
+trap 'finish_unlock_audit "$?"' EXIT
+trap 'interrupt_unlock_audit HUP 129' HUP
+trap 'interrupt_unlock_audit INT 130' INT
+trap 'interrupt_unlock_audit TERM 143' TERM
+record_unlock_phase begin
 
 if ! frzr-release > /dev/null; then
 	echo "Not currently running a frzr deployment"
@@ -14,6 +123,7 @@ if ! frzr-release > /dev/null; then
 fi
 
 MOUNT_PATH=/frzr_root
+audit_stage=mounts
 
 if ! mountpoint -q ${MOUNT_PATH}; then
         mkdir -p ${MOUNT_PATH}
@@ -30,6 +140,7 @@ fi
 DEPLOYMENT=$(frzr-release)
 
 # set to read-write mode
+audit_stage=unlock
 mount -o remount,rw /
 btrfs property set -fts /frzr_root/deployments/${DEPLOYMENT} ro false
 # sed -i -e 's/,ro,/,rw,/' /etc/fstab
@@ -44,16 +155,22 @@ systemctl daemon-reload
 BOOT_CFG="${MOUNT_PATH}/boot/loader/entries/frzr.conf"
 if [ -f "${BOOT_CFG}" ]; then
 	# guard is for compatibility with systems still using syslinux during the transition to systemd-boot
+	audit_stage=esp_copy
+	record_unlock_phase esp_copy
 	cp ${MOUNT_PATH}/boot/${DEPLOYMENT}/* ${MOUNT_PATH}/boot/
+	audit_stage=esp_config
+	record_unlock_phase esp_config
 	sed -i ${BOOT_CFG} -e s,/${DEPLOYMENT}/,/,g
 fi
 
 
 # copy package database and refresh
+audit_stage=package_db
 if [ -d /usr/var/lib/pacman/local ] && [ ! -d /var/lib/pacman/local ]; then
 	mkdir -p /var/lib/pacman
 	cp -r /usr/var/lib/pacman/local /var/lib/pacman/
 	pacman -Sy
 fi
 
+audit_stage=complete
 echo "frzr deployment ${DEPLOYMENT} unlocked"
