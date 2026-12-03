@@ -15,7 +15,8 @@ rotate_unlock_audit() (
 	mv -fT -- "$temporary" "$log.1.zst" || return 1
 	sync -- "${log%/*}" || return 1
 	# The archive is durable before we discard its uncompressed copy.
-	: > "$log"
+	: > "$log" || return 1
+	sync -- "$log"
 )
 
 append_unlock_audit() (
@@ -107,11 +108,11 @@ if [[ -r /proc/self/cgroup ]]; then
 fi
 audit_id="$audit_boot_id:$audit_pid:${EPOCHREALTIME:-0}"
 audit_stage=release_check
-record_unlock_phase begin
 trap 'finish_unlock_audit "$?"' EXIT
 trap 'interrupt_unlock_audit HUP 129' HUP
 trap 'interrupt_unlock_audit INT 130' INT
 trap 'interrupt_unlock_audit TERM 143' TERM
+record_unlock_phase begin
 
 if ! frzr-release > /dev/null; then
 	echo "Not currently running a frzr deployment"

@@ -47,6 +47,17 @@ mountpoint() { return 0; }
 mount() { return 0; }
 btrfs() { return 0; }
 systemctl() { return 0; }
+sync() {
+    local log=${2:-}
+    if [[ "${1:-}" == -- && "$log" == */unlock.log && -n "${FAIL_AUDIT_SYNC:-}" &&
+          "$(tail -n 1 "$log")" == *"event=${FAIL_AUDIT_SYNC} "* ]]; then
+        return 1
+    fi
+    command sync "$@" || return $?
+    if [[ "${TRACE_ROTATION_SYNC:-0}" == 1 && $# == 2 && "$log" == */unlock.log && ! -s "$log" ]]; then
+        touch "$log.rotation-synced"
+    fi
+}
 cp() {
     if [[ "$1" = */boot/test-deployment/* ]]; then
         if [[ "${FAIL_ESP_COPY:-0}" = 1 ]]; then return 43; fi
@@ -111,6 +122,19 @@ cp() {
         self.assertEqual(self.entry.read_text(), 'initrd /test-deployment/initramfs-linux.img\n')
         self.assertFalse((self.esp / 'initramfs-linux.img').exists())
 
+    def test_records_exit_after_begin_sync_failure(self):
+        result = self.run_unlock(FAIL_AUDIT_SYNC='begin')
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn('event=end stage=release_check status=1', self.events()[-1])
+        self.assertFalse((self.esp / 'initramfs-linux.img').exists())
+
+    def test_stops_before_copy_if_checkpoint_sync_fails(self):
+        result = self.run_unlock(FAIL_AUDIT_SYNC='esp_copy')
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn('event=end stage=esp_copy status=1', self.events()[-1])
+        self.assertEqual(self.entry.read_text(), 'initrd /test-deployment/initramfs-linux.img\n')
+        self.assertFalse((self.esp / 'initramfs-linux.img').exists())
+
     def test_keeps_checkpoint_when_killed_during_efi_write(self):
         result = self.run_unlock(KILL_DURING_COPY='1')
         self.assertEqual(result.returncode, -9, result.stderr)
@@ -123,11 +147,12 @@ cp() {
         self.log.parent.mkdir()
         previous = b'recorded\n' * (32 * 1024)
         self.log.write_bytes(previous)
-        result = self.run_unlock()
+        result = self.run_unlock(TRACE_ROTATION_SYNC='1')
         self.assertEqual(result.returncode, 0, result.stderr)
         archive = Path(f'{self.log}.1.zst')
         self.assertTrue(archive.is_file())
         self.assertEqual(subprocess.check_output(['zstd', '-qdc', str(archive)]), previous)
+        self.assertTrue(Path(f'{self.log}.rotation-synced').is_file())
         self.assertLess(self.log.stat().st_size, 256 * 1024)
 
     def test_records_termination_as_interrupted(self):
@@ -141,9 +166,15 @@ cp() {
         with ThreadPoolExecutor(max_workers=4) as workers:
             results = list(workers.map(lambda _: self.run_unlock(FAIL_ESP_COPY='1'), range(4)))
         self.assertEqual([r.returncode for r in results], [43] * 4)
+        lines = []
+        for number in range(14, 0, -1):
+            archive = Path(f'{self.log}.{number}.zst')
+            if archive.is_file():
+                lines.extend(subprocess.check_output(['zstd', '-qdc', str(archive)], text=True).splitlines())
+        lines.extend(self.events())
         events = [
             dict(field.split('=', 1) for field in line.split()[1:])
-            for line in self.events()
+            for line in lines if ' event=' in line
         ]
         self.assertEqual(len(events), 12)
         invocations = {event['invocation'] for event in events}
